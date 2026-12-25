@@ -5,8 +5,9 @@ import re
 import webbrowser
 from pathlib import Path
 
+from config import APP_DIR
 
-PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
+PROMPTS_DIR = APP_DIR / "prompts"
 DEFAULT_PROMPT_FILE = "GPT"
 README_FILENAME = "readme.md"
 MODE_NAMES = ("回复模式", "翻译模式")

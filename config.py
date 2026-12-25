@@ -1,8 +1,15 @@
 import json
 import os
+import sys
 from pathlib import Path
 
-CONFIG_DIR = Path(__file__).resolve().parent
+# 打包成 exe 后，config.json 和 prompts 文件夹都放在 exe 旁边。
+if getattr(sys, "frozen", False):
+    APP_DIR = Path(sys.executable).resolve().parent
+else:
+    APP_DIR = Path(__file__).resolve().parent
+
+CONFIG_DIR = APP_DIR
 CONFIG_PATH = CONFIG_DIR / "config.json"
 
 DEFAULT_CONFIG = {
