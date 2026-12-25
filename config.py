@@ -17,7 +17,8 @@ DEFAULT_CONFIG = {
     "qq_account": "",
     "qq_target_type": "group",
     "qq_target_id": "",
-    "qq_target_name": ""
+    "qq_target_name": "",
+    "prompt_file": ""
 }
 
 

@@ -22,6 +22,8 @@ import threading
 import nh3
 import os
 import re
+import webbrowser
+from pathlib import Path
 
 # 初始化配置
 config = load_config()
@@ -32,6 +34,14 @@ targets_queue = Queue()
 last_reply = ""
 generating = False
 pending_target = None
+
+# 自定义提示词
+PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
+DEFAULT_PROMPT_LABEL = "默认（跟随模式）"
+prompt_files = {}
+prompt_combo = None
+mode_switch = None
+button = None
 
 # QQ 选择状态
 accounts = []
@@ -319,6 +329,121 @@ def current_mode():
     return mode if mode in MODES else "翻译模式"
 
 
+class PromptFileError(Exception):
+    """自定义提示词文件无法使用。"""
+
+
+def scan_prompt_files():
+    """扫描 prompts 目录下的 .md 文件，返回 {显示名: 路径}。"""
+    try:
+        PROMPTS_DIR.mkdir(parents=True, exist_ok=True)
+        paths = sorted(
+            (
+                path for path in PROMPTS_DIR.glob("*.md")
+                if path.is_file()
+            ),
+            key=lambda path: path.name.lower()
+        )
+    except OSError:
+        paths = []
+
+    return {path.stem: path for path in paths}
+
+
+def refresh_prompt_files():
+    """重新扫描提示词文件并恢复上次选择。"""
+    global prompt_files
+
+    prompt_files = scan_prompt_files()
+    labels = [DEFAULT_PROMPT_LABEL] + list(prompt_files.keys())
+
+    if prompt_combo is not None:
+        prompt_combo.configure(values=labels, state="readonly")
+        saved = str(config.get("prompt_file", ""))
+
+        if saved in prompt_files:
+            prompt_combo.set(saved)
+        else:
+            prompt_combo.set(DEFAULT_PROMPT_LABEL)
+
+            if saved:
+                save_ui_config(prompt_file="")
+
+    if button is not None:
+        apply_mode_text()
+
+    return prompt_files
+
+
+def current_prompt_label():
+    if prompt_combo is None:
+        return DEFAULT_PROMPT_LABEL
+
+    label = prompt_combo.get()
+    return label if label in prompt_files else DEFAULT_PROMPT_LABEL
+
+
+def current_button_text():
+    if current_prompt_label() != DEFAULT_PROMPT_LABEL:
+        return "生成并发送"
+
+    return MODES[current_mode()]["button"]
+
+
+def on_prompt_selected(choice):
+    if generating:
+        return
+
+    if choice == DEFAULT_PROMPT_LABEL or choice not in prompt_files:
+        save_ui_config(prompt_file="")
+    else:
+        save_ui_config(prompt_file=choice)
+
+    apply_mode_text()
+
+
+def open_prompts_folder():
+    try:
+        PROMPTS_DIR.mkdir(parents=True, exist_ok=True)
+
+        if os.name == "nt":
+            os.startfile(PROMPTS_DIR)
+        else:
+            webbrowser.open(PROMPTS_DIR.as_uri())
+
+    except OSError as e:
+        messagebox.showerror(
+            "打开失败",
+            str(e)
+        )
+
+
+def resolve_generation_prompt():
+    """返回 (system_prompt, 是否使用自定义提示词)。"""
+    label = current_prompt_label()
+
+    if label == DEFAULT_PROMPT_LABEL:
+        return MODES[current_mode()]["prompt"], False
+
+    path = prompt_files.get(label)
+    if path is None or not path.is_file():
+        raise PromptFileError(
+            f"提示词文件「{label}.md」不存在，请刷新提示词列表。"
+        )
+
+    try:
+        text = path.read_text(encoding="utf-8-sig").strip()
+    except OSError as e:
+        raise PromptFileError(f"读取提示词文件失败：{e}") from e
+
+    if not text:
+        raise PromptFileError(
+            f"提示词文件「{path.name}」是空的，请填写内容后再试。"
+        )
+
+    return text, True
+
+
 # 生成龙语
 def generate(send=True):
     global generating, pending_target
@@ -330,6 +455,13 @@ def generate(send=True):
     user_input = entry.get("1.0", "end").strip()
 
     if not user_input:
+        return
+
+    try:
+        system_prompt, custom_prompt = resolve_generation_prompt()
+    except PromptFileError as e:
+        messagebox.showwarning("提示", str(e))
+        refresh_prompt_files()
         return
 
     target = None
@@ -369,6 +501,8 @@ def generate(send=True):
 
     settings = config.copy()
     settings["mode"] = current_mode()
+    settings["system_prompt"] = system_prompt
+    settings["custom_prompt"] = custom_prompt
 
     threading.Thread(
         target=request_api,
@@ -388,7 +522,7 @@ def finish_generation():
 
     button.configure(
         state="normal",
-        text=MODES[current_mode()]["button"]
+        text=current_button_text()
     )
 
     copy_button.configure(
@@ -402,9 +536,18 @@ def finish_generation():
 def request_api(user_input, settings):
     mode = settings.get("mode", "回复模式")
     max_tokens = settings.get("max_tokens", 500)
+    custom_prompt = bool(settings.get("custom_prompt"))
+    system_prompt = (
+        settings.get("system_prompt")
+        or MODES[mode]["prompt"]
+    )
+
+    if custom_prompt:
+        # 自定义提示词的输出长度可能和翻译模式一样长
+        max_tokens = max(max_tokens, min(4000, len(user_input) * 6 + 300))
 
     # 龙语会把原文膨胀好几倍，翻译长文时放宽输出上限
-    if mode == "翻译模式":
+    elif mode == "翻译模式":
         max_tokens = max(max_tokens, min(4000, len(user_input) * 6 + 300))
 
         # 用标记包住原文，避免模型把原文当成在跟它说话而去回复
@@ -426,7 +569,7 @@ def request_api(user_input, settings):
                 messages=[
                     {
                         "role": "system",
-                        "content": MODES[mode]["prompt"]
+                        "content": system_prompt
                     },
                     {
                         "role": "user",
@@ -1287,6 +1430,27 @@ def copy_reply():
 
 # 根据当前模式更新提示文字和按钮文字
 def apply_mode_text():
+    custom_label = current_prompt_label()
+
+    if custom_label != DEFAULT_PROMPT_LABEL:
+        hint_label.configure(
+            text=(
+                f"自定义提示词：{custom_label}"
+                "（Enter 生成并发送 · Shift+Enter 换行 · Ctrl+Enter 仅生成）"
+            )
+        )
+
+        if mode_switch is not None:
+            mode_switch.configure(state="disabled")
+
+        if button is not None and button.cget("state") != "disabled":
+            button.configure(text="生成并发送")
+
+        return
+
+    if mode_switch is not None:
+        mode_switch.configure(state="normal")
+
     mode = MODES[current_mode()]
 
     hint_label.configure(
@@ -1317,6 +1481,7 @@ def ui():
     global entry, output, button, copy_button, hint_label
     global account_combo, target_combo, target_type_switch
     global refresh_button, qq_status_label
+    global prompt_combo, mode_switch
 
     # 标题
     label = ctk.CTkLabel(
@@ -1334,6 +1499,39 @@ def ui():
     )
     mode_switch.set(current_mode())
     mode_switch.pack(pady=5)
+
+    # 自定义提示词选择
+    prompt_row = ctk.CTkFrame(app, fg_color="transparent")
+    prompt_row.pack(pady=5)
+
+    ctk.CTkLabel(
+        prompt_row,
+        text="提示词"
+    ).pack(side="left", padx=5)
+
+    prompt_combo = ctk.CTkComboBox(
+        prompt_row,
+        width=280,
+        state="readonly",
+        values=[DEFAULT_PROMPT_LABEL],
+        command=on_prompt_selected
+    )
+    prompt_combo.set(DEFAULT_PROMPT_LABEL)
+    prompt_combo.pack(side="left", padx=5)
+
+    ctk.CTkButton(
+        prompt_row,
+        text="刷新",
+        width=60,
+        command=refresh_prompt_files
+    ).pack(side="left", padx=5)
+
+    ctk.CTkButton(
+        prompt_row,
+        text="打开文件夹",
+        width=100,
+        command=open_prompts_folder
+    ).pack(side="left", padx=5)
 
     # QQ 发送面板：选择发送账号和聊天对象
     qq_panel = ctk.CTkFrame(app, fg_color="transparent")
@@ -1435,6 +1633,7 @@ def ui():
     )
     button.pack(pady=10)
 
+    refresh_prompt_files()
     apply_mode_text()
 
     # Markdown 渲染区域
@@ -1486,8 +1685,8 @@ def ui():
 if __name__ == "__main__":
     app = ctk.CTk()
     app.title("龙语生成器")
-    app.geometry("700x700")
-    app.minsize(600, 560)
+    app.geometry("700x760")
+    app.minsize(600, 620)
 
     ui()
     app.mainloop()
