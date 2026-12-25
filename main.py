@@ -1,22 +1,20 @@
 
 from openai import OpenAI
+import snowluma_launcher
 from prompt_manager import PromptFileError
 import prompt_manager
 from config import load_config, save_config
 from qq_sender import (
-    QQAccount,
     discover_accounts,
     get_friend_list,
     get_group_list,
-    get_login_info,
     markdown_to_plain,
     send_text,
     snowluma_dir,
 )
 from tkinterweb import HtmlFrame
-from tkinter import messagebox
+from tkinter import BooleanVar, messagebox
 from queue import Queue, Empty
-from dataclasses import replace
 import customtkinter as ctk
 import markdown
 import threading
@@ -607,7 +605,7 @@ def render_markdown(text):
 def open_settings():
     window = ctk.CTkToplevel(app)
     window.title("设置")
-    window.geometry("450x520")
+    window.geometry("450x580")
     window.resizable(False, False)
 
     window.transient(app)
@@ -749,6 +747,15 @@ def open_settings():
     snowluma_entry.insert(0, config.get("snowluma_dir", ""))
     snowluma_entry.pack(pady=5)
 
+    snowluma_auto_start_var = BooleanVar(
+        value=bool(config.get("snowluma_auto_start", True))
+    )
+    ctk.CTkCheckBox(
+        window,
+        text="SnowLuma 未运行时自动启动",
+        variable=snowluma_auto_start_var,
+    ).pack(pady=(4, 0))
+
     # 保存配置
     def save():
         new_config = config.copy()
@@ -757,6 +764,7 @@ def open_settings():
         new_config["model"] = model_entry.get().strip()
         new_config["api_key_source"] = selected_source()
         new_config["snowluma_dir"] = snowluma_entry.get().strip()
+        new_config["snowluma_auto_start"] = bool(snowluma_auto_start_var.get())
 
         if new_config["api_key_source"] == "direct":
             new_config["api_key"] = key_entry.get().strip()
@@ -818,6 +826,8 @@ def open_settings():
             snowluma_changed = (
                 new_config["snowluma_dir"]
                 != str(config.get("snowluma_dir", ""))
+                or new_config["snowluma_auto_start"]
+                != bool(config.get("snowluma_auto_start", True))
             )
             save_config(new_config)
             config.update(new_config)
@@ -885,24 +895,27 @@ def set_qq_controls_enabled(enabled):
         target_combo.configure(state="disabled")
 
 
-def discover_worker(request_id, directory):
+def discover_worker(request_id, directory, auto_start):
     try:
         raw_accounts = discover_accounts(directory)
-        online = []
-        errors = []
-
-        for account in raw_accounts:
-            try:
-                info = get_login_info(account)
-                nickname = str(info.get("nickname") or "").strip()
-                online.append(replace(account, nickname=nickname))
-            except Exception as e:
-                errors.append((account.uin, str(e)))
+        online, errors, _ = snowluma_launcher.ensure_online(
+            directory,
+            raw_accounts,
+            auto_start=auto_start,
+            on_status=lambda text: accounts_queue.put(
+                (request_id, "status", text)
+            ),
+        )
 
         accounts_queue.put((request_id, "ok", online, errors))
 
-    except Exception as e:
+    except snowluma_launcher.SnowLumaStartError as e:
         accounts_queue.put((request_id, "error", str(e)))
+
+    except Exception as e:
+        accounts_queue.put(
+            (request_id, "error", f"读取 SnowLuma 账号失败：{e}")
+        )
 
 
 def check_accounts_result(request_id):
@@ -920,12 +933,14 @@ def check_accounts_result(request_id):
         app.after(50, lambda: check_accounts_result(request_id))
         return
 
+    if item[1] == "status":
+        set_qq_status(item[2])
+        app.after(100, lambda: check_accounts_result(request_id))
+        return
+
     if item[1] == "error":
         refresh_button.configure(state="normal")
-        set_qq_status(
-            f"读取 SnowLuma 账号失败：{item[2]}",
-            "#D9534F"
-        )
+        set_qq_status(item[2], "#D9534F")
         return
 
     _, _, online, errors = item
@@ -962,10 +977,11 @@ def refresh_accounts():
     set_qq_status("正在读取 SnowLuma 账号...")
 
     directory = snowluma_dir(config.get("snowluma_dir"))
+    auto_start = bool(config.get("snowluma_auto_start", True))
 
     threading.Thread(
         target=discover_worker,
-        args=(request_id, directory),
+        args=(request_id, directory, auto_start),
         daemon=True
     ).start()
 

@@ -42,9 +42,12 @@ python main.py
 
 ### 通过 SnowLuma 发送到 QQ
 
-需要本机已经运行 SnowLuma（默认目录 `C:\SnowLuma`），并且登录了要发送的 QQ 账号；该账号在 `config/onebot_<uin>.json` 里配置并启用了 OneBot HTTP 服务。程序会读取这些配置里的 HTTP 地址和 accessToken，调用 `get_login_info` 过滤出在线账号，不需要截图识别 QQ 窗口。
+需要本机有 SnowLuma（默认目录 `C:\SnowLuma`），并且登录了要发送的 QQ 账号；该账号在 `config/onebot_<uin>.json` 里配置并启用了 OneBot HTTP 服务。程序会读取这些配置里的 HTTP 地址和 accessToken，调用 `get_login_info` 过滤出在线账号，不需要截图识别 QQ 窗口。
 
 - 设置的「SnowLuma 目录」留空时使用默认路径 `C:\SnowLuma`；目录不对时可以在设置里修改，保存后会重新读取账号。
+- 启动程序、点击账号旁的「刷新」或修改 SnowLuma 目录后，程序会先检查 SnowLuma 是否在运行。如果 SnowLuma 没有运行，并且设置里勾选了「SnowLuma 未运行时自动启动」（默认开启），程序会使用 SnowLuma 目录里的 `node.exe`（没有时用系统 `node`）启动 `index.mjs`，并等待 QQ 登录和 OneBot 接口就绪，最长约 25 秒。启动日志保存在 SnowLuma 的 `logs/snowluma-console-*.log`。
+- 如果 SnowLuma 已经在运行但 QQ 没有登录或 OneBot 接口未就绪，程序不会重复启动，只会提示检查 QQ 登录状态和 OneBot HTTP 配置。
+- 不需要自动启动时，可以在设置里取消勾选「SnowLuma 未运行时自动启动」。
 - 主界面「发送账号」选择用哪个 QQ 发消息；「发送到」先选「群聊」或「好友」，再选具体聊天。选择会记到 `config.json` 里。
 - 输入框按 `Enter` 生成并发送，`Shift+Enter` 换行，`Ctrl+Enter` 只生成不发送；「生成并发送 / 翻译并发送」按钮与 `Enter` 行为一致。
 - 生成结果先在下方结果区显示，再转成纯文本发到 QQ；超过 1200 字会按段落自动分成多条发送。

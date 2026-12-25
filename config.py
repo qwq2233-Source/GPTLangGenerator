@@ -22,6 +22,7 @@ DEFAULT_CONFIG = {
     "max_tokens": 500,
     "mode": "翻译模式",
     "snowluma_dir": "",
+    "snowluma_auto_start": True,
     "qq_account": "",
     "qq_target_type": "group",
     "qq_target_id": "",

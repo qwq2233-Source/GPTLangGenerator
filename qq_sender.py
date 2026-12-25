@@ -261,8 +261,8 @@ def call_action(account: QQAccount, action: str, params=None, timeout=DEFAULT_TI
     return data.get("data")
 
 
-def get_login_info(account: QQAccount) -> dict:
-    data = call_action(account, "get_login_info")
+def get_login_info(account: QQAccount, timeout=DEFAULT_TIMEOUT) -> dict:
+    data = call_action(account, "get_login_info", timeout=timeout)
     return data if isinstance(data, dict) else {}
 
 
