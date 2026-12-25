@@ -16,6 +16,7 @@ DEFAULT_CONFIG = {
     "api_base_url": "https://api.deepseek.com/v1",
     "api_key": "",
     "api_key_env": "",
+    "api_key_source": "env",
     "model": "deepseek-chat",
     "temperature": 0.7,
     "max_tokens": 500,
@@ -56,3 +57,9 @@ def save_config(config):
             indent=4,
             ensure_ascii=False
         )
+
+    if os.name != "nt":
+        try:
+            os.chmod(CONFIG_PATH, 0o600)
+        except OSError:
+            pass

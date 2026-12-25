@@ -1,5 +1,5 @@
-openai
-customtkinter
-markdown
-tkinterweb
-nh3
+openai==3.76.1
+customtkinter==6.0.0
+markdown==3.11.5
+tkinterweb==4.25.5
+nh3==0.3.8

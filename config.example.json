@@ -1,0 +1,16 @@
+{
+    "api_base_url": "https://api.deepseek.com/v1",
+    "api_key": "",
+    "api_key_env": "",
+    "api_key_source": "env",
+    "model": "deepseek-chat",
+    "temperature": 0.7,
+    "max_tokens": 500,
+    "mode": "翻译模式",
+    "snowluma_dir": "",
+    "qq_account": "",
+    "qq_target_type": "group",
+    "qq_target_id": "",
+    "qq_target_name": "",
+    "prompt_file": "GPT"
+}

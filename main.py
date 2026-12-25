@@ -23,6 +23,9 @@ import threading
 import nh3
 import os
 import re
+import sys
+import ipaddress
+from urllib.parse import urlparse
 
 # 初始化配置
 config = load_config()
@@ -72,6 +75,44 @@ ENV_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 # API Key 来源：二选一
 KEY_SOURCES = {"direct": "直接输入", "env": "环境变量"}
+
+
+def is_loopback_host(hostname):
+    if not hostname:
+        return False
+
+    host = hostname.strip().lower().strip("[]")
+    if host == "localhost":
+        return True
+
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_api_base_url(url):
+    """校验 API Base URL，返回错误信息或 None。"""
+    value = str(url or "").strip()
+
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return "请输入有效的 API Base URL。"
+
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return "请输入有效的 API Base URL（例如 https://api.deepseek.com/v1）。"
+
+    if parsed.username or parsed.password:
+        return "API Base URL 不能包含用户名或密码。"
+
+    if parsed.scheme == "http" and not is_loopback_host(parsed.hostname):
+        return (
+            "API Base URL 必须使用 HTTPS；"
+            "只有本机回环地址（127.0.0.1 / localhost / ::1）允许使用 HTTP。"
+        )
+
+    return None
 
 
 def key_source(settings):
@@ -297,6 +338,12 @@ def request_api(user_input, settings):
         ))
         return
 
+    base_url = str(settings.get("api_base_url") or "").strip()
+    url_error = validate_api_base_url(base_url)
+    if url_error:
+        result_queue.put((False, url_error))
+        return
+
     if custom_prompt:
         # 自定义提示词的输出长度可能和翻译模式一样长
         max_tokens = max(max_tokens, min(4000, len(user_input) * 6 + 300))
@@ -315,7 +362,7 @@ def request_api(user_input, settings):
     try:
         with OpenAI(
             api_key=resolve_api_key(settings)[0],
-            base_url=settings["api_base_url"],
+            base_url=base_url,
             timeout=60.0
         ) as client:
 
@@ -629,7 +676,10 @@ def open_settings():
     def update_status(event=None):
         if selected_source() == "direct":
             if key_entry.get().strip():
-                text, color = "将使用上方填写的 API Key", "#3A9D5D"
+                text, color = (
+                    "将使用上方填写的 API Key（明文保存在 config.json）",
+                    "#E6A23C"
+                )
             else:
                 text, color = "请填写 API Key", "#D9534F"
 
@@ -736,12 +786,11 @@ def open_settings():
         ):
             return
 
-        if not new_config["api_base_url"].startswith(
-            ("https://", "http://")
-        ):
+        url_error = validate_api_base_url(new_config["api_base_url"])
+        if url_error:
             messagebox.showwarning(
-                "提示",
-                "请输入有效的 API Base URL。",
+                "安全提示",
+                url_error,
                 parent=window
             )
             return
@@ -753,6 +802,17 @@ def open_settings():
                 parent=window
             )
             return
+
+        if new_config["api_key_source"] == "direct" and new_config["api_key"]:
+            if new_config["api_key"] != config.get("api_key", ""):
+                if not messagebox.askyesno(
+                    "安全提示",
+                    "API Key 将以明文保存在 config.json 中。\n"
+                    "请不要把该文件分享或提交到公开仓库；"
+                    "需要更安全的方式时，请改用环境变量。\n\n仍然保存吗？",
+                    parent=window
+                ):
+                    return
 
         try:
             snowluma_changed = (
@@ -785,9 +845,16 @@ def save_ui_config(**values):
 
     try:
         save_config(config)
+        return True
 
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"保存配置失败：{e}", file=sys.stderr)
+        messagebox.showerror(
+            "配置保存失败",
+            "配置未能写入磁盘，本次修改只在当前运行中有效。\n"
+            + str(e)
+        )
+        return False
 
 
 def set_qq_status(text, color="gray"):
@@ -1227,14 +1294,8 @@ def apply_mode_text():
 
 # 切换模式并记住选择
 def switch_mode(mode):
-    config["mode"] = mode
+    save_ui_config(mode=mode)
     apply_mode_text()
-
-    try:
-        save_config(config)
-
-    except Exception:
-        pass
 
 
 # 初始化 UI

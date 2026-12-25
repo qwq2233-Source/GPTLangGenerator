@@ -8,14 +8,16 @@
 from __future__ import annotations
 
 import html
+import ipaddress
 import json
 import os
 import re
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 DEFAULT_SNOWLUMA_DIR = Path(r"C:\SnowLuma")
 DEFAULT_TIMEOUT = 15
@@ -32,7 +34,7 @@ class OneBotError(Exception):
 class QQAccount:
     uin: str
     base_url: str
-    token: str = ""
+    token: str = field(default="", repr=False)
     nickname: str = ""
 
     @property
@@ -58,6 +60,32 @@ def snowluma_dir(configured=None) -> Path:
     return Path(configured or DEFAULT_SNOWLUMA_DIR)
 
 
+def _is_loopback_bind_host(host) -> bool:
+    """允许连接本机回环地址；绑定为通配地址时客户端也走本机回环。"""
+    value = (host or "").strip().lower().strip("[]")
+
+    if value in ("", "localhost", "0.0.0.0", "::"):
+        return True
+
+    try:
+        address = ipaddress.ip_address(value)
+        return address.is_loopback or address.is_unspecified
+    except ValueError:
+        return False
+
+
+def _is_loopback_host(host) -> bool:
+    value = (host or "").strip().lower().strip("[]")
+
+    if value == "localhost":
+        return True
+
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
 def _base_url(host, port, path="/") -> str:
     host = (host or "127.0.0.1").strip()
     if host in ("0.0.0.0", "::", "[::]"):
@@ -70,6 +98,38 @@ def _base_url(host, port, path="/") -> str:
     return f"http://{host}:{int(port)}{path}"
 
 
+def validate_endpoint(url):
+    """校验 OneBot 接口地址，返回错误信息或 None。"""
+    value = str(url or "").strip()
+
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return "OneBot 接口地址无效。"
+
+    if parsed.scheme == "https" and parsed.hostname:
+        return None
+
+    if parsed.scheme == "http":
+        if _is_loopback_host(parsed.hostname):
+            return None
+        return (
+            "OneBot HTTP 接口只允许本机回环地址"
+            "（127.0.0.1 / localhost / ::1）；"
+            "远程地址请使用 HTTPS。"
+        )
+
+    return "OneBot 接口必须是本机 HTTP 或 HTTPS 地址。"
+
+
+def _redact(text, secret):
+    """从错误信息中抹掉访问令牌。"""
+    value = str(text)
+    if secret:
+        value = value.replace(str(secret), "***")
+    return value
+
+
 def _endpoint_from_config(data):
     """从一个 onebot_<uin>.json 中取出首个启用的 HTTP 节点，返回 (base_url, token)。"""
     networks = data.get("networks") or {}
@@ -80,19 +140,25 @@ def _endpoint_from_config(data):
             if not isinstance(server, dict) or server.get("enabled") is False:
                 continue
             port = server.get("port")
-            if port:
-                return (
-                    _base_url(server.get("host"), port, server.get("path", "/")),
-                    str(server.get("accessToken") or ""),
-                )
+            if not port:
+                continue
+            host = server.get("host")
+            if not _is_loopback_bind_host(host):
+                # 远程 OneBot HTTP 会把访问令牌暴露在明文传输中
+                continue
+            return (
+                _base_url(host, port, server.get("path", "/")),
+                str(server.get("accessToken") or ""),
+            )
 
     # 旧版格式：networks.http
     legacy = networks.get("http")
     if isinstance(legacy, dict) and legacy.get("enabled", True) is not False:
         port = legacy.get("port")
-        if port:
+        host = legacy.get("host")
+        if port and _is_loopback_bind_host(host):
             return (
-                _base_url(legacy.get("host"), port, legacy.get("path", "/")),
+                _base_url(host, port, legacy.get("path", "/")),
                 str(legacy.get("accessToken") or ""),
             )
 
@@ -124,6 +190,10 @@ def discover_accounts(directory=None) -> list[QQAccount]:
 
 def call_action(account: QQAccount, action: str, params=None, timeout=DEFAULT_TIMEOUT):
     """调用一个 OneBot HTTP 动作并返回 data 字段。"""
+    endpoint_error = validate_endpoint(account.base_url)
+    if endpoint_error:
+        raise OneBotError(endpoint_error)
+
     payload = json.dumps(
         {"action": action, "params": params or {}},
         ensure_ascii=False,
@@ -146,14 +216,17 @@ def call_action(account: QQAccount, action: str, params=None, timeout=DEFAULT_TI
     except urllib.error.HTTPError as e:
         detail = ""
         try:
-            detail = e.read().decode("utf-8", "replace")[:300]
+            detail = _redact(
+                e.read().decode("utf-8", "replace")[:300],
+                account.token
+            )
         except Exception:
             pass
         raise OneBotError(
             f"SnowLuma 接口返回 HTTP {e.code}" + (f"：{detail}" if detail else "")
         ) from e
     except urllib.error.URLError as e:
-        reason = getattr(e, "reason", e)
+        reason = _redact(getattr(e, "reason", e), account.token)
         raise OneBotError(
             f"无法连接 SnowLuma OneBot 接口（{account.base_url}）：{reason}。"
             "请确认 SnowLuma 正在运行、该 QQ 已登录，并且已启用 OneBot HTTP。"
@@ -161,7 +234,9 @@ def call_action(account: QQAccount, action: str, params=None, timeout=DEFAULT_TI
     except TimeoutError as e:
         raise OneBotError(f"SnowLuma 接口超时（{account.base_url}）。") from e
     except OSError as e:
-        raise OneBotError(f"请求 SnowLuma 接口失败：{e}") from e
+        raise OneBotError(
+            f"请求 SnowLuma 接口失败：{_redact(e, account.token)}"
+        ) from e
 
     try:
         data = json.loads(raw.decode("utf-8", "replace"))
@@ -177,7 +252,10 @@ def call_action(account: QQAccount, action: str, params=None, timeout=DEFAULT_TI
         message = data.get("message") or data.get("wording") or data.get("msg")
         raise OneBotError(
             f"OneBot 动作 {action} 失败"
-            + (f"：{message}" if message else f"（retcode={retcode}）")
+            + (
+                f"：{_redact(message, account.token)}"
+                if message else f"（retcode={retcode}）"
+            )
         )
 
     return data.get("data")
