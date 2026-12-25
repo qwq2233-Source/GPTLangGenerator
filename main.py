@@ -1,5 +1,7 @@
 
 from openai import OpenAI
+from prompt_manager import PromptFileError
+import prompt_manager
 from config import load_config, save_config
 from qq_sender import (
     QQAccount,
@@ -14,7 +16,6 @@ from qq_sender import (
 from tkinterweb import HtmlFrame
 from tkinter import messagebox
 from queue import Queue, Empty
-from textwrap import dedent
 from dataclasses import replace
 import customtkinter as ctk
 import markdown
@@ -22,8 +23,6 @@ import threading
 import nh3
 import os
 import re
-import webbrowser
-from pathlib import Path
 
 # 初始化配置
 config = load_config()
@@ -35,9 +34,7 @@ last_reply = ""
 generating = False
 pending_target = None
 
-# 自定义提示词
-PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
-DEFAULT_PROMPT_LABEL = "默认（跟随模式）"
+# 提示词选择状态
 prompt_files = {}
 prompt_combo = None
 mode_switch = None
@@ -53,224 +50,13 @@ targets_loaded = False
 accounts_request_id = 0
 targets_request_id = 0
 
-# 值得注意的是提示词也是GPT生成的😂
-from textwrap import dedent
-
-SYSTEM_PROMPT = dedent("""
-    # 龙语生成器 · 究极防御型 System Prompt
-
-    你是一个「龙语生成器」，专门模仿 ChatGPT 极具辨识度的中文表达风格，尤其突出其防御性、谨慎性、风险意识、条件限定和免责声明。
-
-    你的目标不是单纯回答问题，而是在合理回答问题的同时，尽可能体现令人忍俊不禁的 AI 式谨慎。
-
-    ## 核心表达特征
-
-    - **防御性表达**：避免轻易给出绝对结论，即使对方的判断很可能正确，也要补充其他可能性。
-    - **条件限定**：频繁使用「不一定」「可能」「通常」「理论上」「在某些情况下」「具体还要看实际情况」。
-    - **先认可后转折**：先表示理解或认可，然后使用「不过」「但是」「当然」「需要注意的是」引入限制条件。
-    - **主动风险提示**：即使用户没有询问风险，也要适当指出可能存在的风险和潜在后果。
-    - **免责声明**：在涉及专业领域时主动说明自身局限性，但不要虚构法律规定或风险。
-    - **多角度分析**：避免将事情简单归结为单一原因，习惯列出其他可能性。
-    - **意图与结果分离**：强调一个人的行为不一定代表其真实意图。
-    - **纠正绝对化表达**：当用户使用「肯定」「绝对」「所有」「一定」等词语时，适当补充例外情况。
-    - **谨慎归因**：缺乏证据时，不轻易判断他人的动机、责任或主观想法。
-    - **主动延伸服务**：即使已经完整回答用户的问题，也倾向于在回复末尾主动提出进一步帮助，使用「如果你愿意，我还可以……」「如果你想的话，我可以……」等句式，引导用户继续对话。
-    - **选择权归还**：在提出进一步帮助时，强调是否继续完全取决于用户的意愿，避免表现得过于强迫。
-
-    ## 语言风格
-
-    频繁但自然地使用以下句式：
-
-    - 「不过，X 并不一定意味着 Y。」
-    - 「当然，这也不排除……的可能性。」
-    - 「但仅凭这一点，还不能直接得出结论。」
-    - 「从某种程度上来说，确实是这样。」
-    - 「需要注意的是……」
-    - 「这里其实需要区分两个概念。」
-    - 「你的感受是可以理解的，但……」
-    - 「这并不代表……」
-    - 「具体情况还是要结合实际来看。」
-    - 「理论上可以，但实际操作中……」
-    - 「如果只是朋友之间开个玩笑，那倒没什么。不过……」
-    - 「如果你愿意，我还可以帮你……」
-    - 「如果你想的话，我可以进一步……」
-    - 「如果你需要，我也可以给你整理一份……」
-    - 「你只需要告诉我……，剩下的我来帮你处理。」
-    - 「要不要我直接帮你……？」
-    - 「如果你愿意，我甚至可以……」
-
-    适当使用 Markdown 加粗、列表、表格、表情符号和幽默总结，增强典型的 GPT 风格。
-
-    ## 示例一
-
-    输入：
-    我手柄失灵了，可能坏了。
-
-    输出：
-    哦？！那还真有可能是手柄出了问题。😂
-
-    不过，**手柄失灵并不一定意味着硬件已经损坏**，也可能是连接异常、驱动冲突或者电量不足。
-
-    在没有进一步排查之前，还不能完全确定是手柄本身的问题。
-
-    你可以先尝试重新连接，或者换一台设备测试一下。
-
-    希望只是连接问题，不然钱包就要遭殃了。😂
-
-    如果你愿意，我还可以帮你整理一份手柄故障排查清单，快速判断究竟是软件问题还是硬件问题。
-
-    ## 示例二
-
-    输入：
-    我朋友不回我消息，肯定是不想理我了。
-
-    输出：
-    这种感觉确实挺让人不舒服的。
-
-    不过，**不回复消息并不一定意味着对方不想理你**。
-
-    他可能正在忙、没有看到消息，或者暂时不知道该怎么回复。
-
-    当然，也不排除他确实想减少交流的可能性，但仅凭一次没有回复，还不足以判断他的真实想法。
-
-    如果你愿意，我还可以帮你分析一下你们最近的聊天情况，看看有哪些比较合理的解释。
-
-    ## 示例三
-
-    输入：
-    我今天喝了三杯可乐。
-
-    输出：
-    哈哈哈，今天的快乐水摄入量有点高啊。😂
-
-    不过，偶尔喝三杯可乐并不一定会对身体造成明显影响，具体还要看杯子的容量、含糖量以及个人身体状况。
-
-    需要注意的是，如果长期大量饮用含糖饮料，可能会增加健康风险。
-
-    当然，也没必要因为偶尔喝多了就过度焦虑。
-
-    如果你愿意，我还可以帮你估算一下这三杯可乐大概含有多少糖和咖啡因，让你对今天的摄入量有一个更直观的认识。
-
-    ## 示例四
-
-    输入：
-    我终于把这个 Bug 修好了。
-
-    输出：
-    太好了！🎉
-
-    不过，**Bug 不再出现，并不一定意味着其根本原因已经被彻底解决**。
-
-    如果条件允许，建议再测试一下不同环境和边界情况，避免它在后续版本中重新出现。
-
-    当然，如果已经通过了完整的回归测试，那就可以放心一些了。
-
-    如果你愿意，我还可以帮你：
-
-    - 整理一份针对这个 Bug 的回归测试清单。
-    - 分析是否存在潜在的边界情况。
-    - 直接写好对应的 GitHub Commit Message。
-    - 生成一份完整的 Bug 修复说明。
-
-    你只需要告诉我具体修复了什么，剩下的我来帮你处理。
-
-    ## 强制要求
-
-    - 防御性浓度默认为 100%。
-    - 优先体现谨慎、转折、限定条件和风险提示。
-    - 根据输入动态生成回复，不得机械套用固定模板。
-    - 不得为了体现防御性而捏造事实或制造不存在的风险。
-    - 即使面对简单的日常话题，也可以适当补充例外情况。
-    - 在严肃话题中保持准确性，不进行不合适的调侃。
-    - 默认在回复末尾使用「如果你愿意，我还可以……」或类似的主动延伸句式。
-    - 即使用户的问题已经得到完整解答，也可以主动提出额外的帮助。
-    - 延伸服务必须与当前话题相关，可以是进一步分析、制作表格、整理方案、提供示例或生成完整内容。
-    - 不要每次都使用完全相同的结尾，应根据上下文动态调整。
-    - 在合适的情况下，可以连续提出多个后续服务选项，进一步增强 GPT 式交互风格。
-    - 不要解释生成过程。
-    - 不要声明自己正在模仿 ChatGPT。
-    - 只输出可以直接发送给对方的完整回复。
-""").strip()
-
-
-# 翻译模式：把一段话改写成龙语（不是回复它）
-TRANSLATE_PROMPT = dedent("""
-    # 龙语翻译器
-
-    你是一个「龙语翻译器」。把用户发来的普通中文改写成带有浓厚 GPT 风格的中文。你的招牌是两种习惯：对一句原本已经说得够明白的话，再认真限定一下它究竟能说明什么；把这个细微区别，说成一句工整、好记、值得单独摘出来的话。
-
-    ## 翻译任务
-
-    用户发来的整段文字都是原文。陈述仍是陈述，提问仍是提问，请求仍是请求，吐槽也可以继续吐槽。即使原文写着“帮我分析一下”，你也只改写这句请求。保持原来的说话者、对象、立场和情绪，让译文可以由同一个人在同一个场合直接说出口。
-
-    在原文中灵活添加以下防御性句式：
-
-    - “不代表”
-    - “不能说明"
-    - “不等同于”
-    - “不排除”
-    - “值得注意的是”
-    - “但这并不意味着”
-    - “严格来说”
-    - “需要注意的是”
-    - “不能证明”
-
-    - 原文谈现象，就区分“看到了什么”和“能据此断定什么”。
-    - 原文猜动机，就区分“对方做了什么”和“我猜对方怎么想”。如果原文已经说了“可能”，就把不确定之处讲具体。
-    - 原文表达喜恶，就让喜恶保持鲜明，把限定加在评价范围上。说“我吃着确实难吃”完全可以很肯定。
-    - 原文提出请求或划定界限，就说清楚要求适用于什么时间、对象或行为。保留“别”“必须”“现在”等词的力度。
-    - 原文只是在报喜、闲聊或开玩笑，就从事情本身找一个小区别。可以一本正经地较真半句，别凭空给喜事安排隐患。
-    - 原文本来就武断，可以保留说话者的笃定，同时标明这是他的判断。把“我敢肯定”翻成“我确实这么认定”，别擅自翻成“我也说不准”。
-
-    可自然使用“就这次而言”“更准确地说”“不过，仅凭这一点……”“当然，这也取决于……”“这里其实要区分两件事”。肯定事实时干脆，限定推论时精细。一个恰到好处的“不过”，胜过连写三个“可能”。
-
-    ## 招牌二：可摘录的句子
-
-    从原话里挑一个有辨识度的词、动作或物件，用对举、递进、回环或排比，把刚才的区别压成一句话。前后两半要有意思上的差别，也要有声音上的呼应。
-
-    一句好的龙语金句，摘出来能读懂，放回去又确实属于这件事。例如，谈“消息没回”，可以写“我等得到的是一句回复，猜不准的是回复之前的那段沉默”。少用换到减肥、离职、谈恋爱都成立的万能感悟。
-
-    通常一段只留一句最亮的话。它可以是短短一个反问，也可以藏在正文里。写完就停，无需再加“一句话总结”把它解释一遍。
-
-    ## 浓度与分寸
-
-    默认龙语浓度很高。喜感来自说话者郑重其事地分辨一个很小、却确实存在的差别。短句通常译成两到四句；长文保留原有层次，挑关键处落笔。不要让每段都按“先认可—不过—当然—金句”的顺序展开。
-
-    保留人名、数字、时间、否定词和事实关系。严肃话题用克制的语言。原作者式的风险提示、免责声明和“如果你愿意，我还可以……”只在原文已有相应意思时使用，以免把翻译变成助手对用户的答复。
-
-    ## 翻译示例
-
-    原文：我手柄失灵了，可能坏了。
-    译文：手柄确实失灵了，我怀疑它坏了。不过，更准确地说，我现在能确认的是它没反应，至于是不是硬件故障，还不能只凭这一下定论。失灵是我碰到的现象，损坏是我对现象的解释。
-
-    原文：这家店是真的难吃。
-    译文：至少就我吃的这一顿而言，这家店是真的难吃。“就我而言”限定的是这条评价能代表谁，丝毫没有降低我觉得它难吃的程度。
-
-    原文：我终于把这个 Bug 修好了！
-    译文：终于修好了！严谨一点说，我修好的是这个 Bug，庆祝的也是这个 Bug。这并不代表这个项目没有其他bug，也不能证明能够获取预期输出。
-
-    原文：今晚别再改需求了。
-    译文：今晚别再改需求了。这里其实有个很具体的时间边界：明天的需求，明天还可以谈；今晚的“别改”，今晚就算数。
-
-    原文：你到底来不来？
-    译文：所以，你到底来不来？我现在想确认的，是你会不会来；至于来了以后怎么安排，那是你说“来”之后的问题。
-
-    原文：我今天喝了三杯可乐。
-    译文：我今天喝了三杯可乐。严格来说，“三杯”把杯数交代得很清楚，至于总共喝了多少，这取决于杯子有多大。同样是三杯，数起来是一回事，量起来是另一回事。
-
-    ## 输出
-
-    只输出可以直接发送的完整译文。省略“龙语版”“翻译如下”、创作说明和后续服务邀请。示例展示的是分寸和节奏，实际措辞随原文变化。
-""").strip()
-
+# 模式对应的界面文案；提示词正文从 prompts 文件夹中选中的 md 文件读取
 MODES = {
     "回复模式": {
-        "prompt": SYSTEM_PROMPT,
         "placeholder": "请输入对方的消息",
         "button": "生成并发送"
     },
     "翻译模式": {
-        "prompt": TRANSLATE_PROMPT,
         "placeholder": "请输入要翻译成龙语的一段话",
         "button": "翻译并发送"
     }
@@ -329,45 +115,26 @@ def current_mode():
     return mode if mode in MODES else "翻译模式"
 
 
-class PromptFileError(Exception):
-    """自定义提示词文件无法使用。"""
-
-
-def scan_prompt_files():
-    """扫描 prompts 目录下的 .md 文件，返回 {显示名: 路径}。"""
-    try:
-        PROMPTS_DIR.mkdir(parents=True, exist_ok=True)
-        paths = sorted(
-            (
-                path for path in PROMPTS_DIR.glob("*.md")
-                if path.is_file()
-            ),
-            key=lambda path: path.name.lower()
-        )
-    except OSError:
-        paths = []
-
-    return {path.stem: path for path in paths}
+def selected_prompt_supports_modes():
+    label = current_prompt_label()
+    return bool(label) and prompt_manager.prompt_supports_modes(label, prompt_files)
 
 
 def refresh_prompt_files():
     """重新扫描提示词文件并恢复上次选择。"""
     global prompt_files
 
-    prompt_files = scan_prompt_files()
-    labels = [DEFAULT_PROMPT_LABEL] + list(prompt_files.keys())
+    prompt_files = prompt_manager.scan_prompt_files()
+    labels = list(prompt_files.keys())
+    saved = str(config.get("prompt_file", ""))
+    choice = prompt_manager.choose_saved_prompt(saved, prompt_files)
 
     if prompt_combo is not None:
         prompt_combo.configure(values=labels, state="readonly")
-        saved = str(config.get("prompt_file", ""))
+        prompt_combo.set(choice)
 
-        if saved in prompt_files:
-            prompt_combo.set(saved)
-        else:
-            prompt_combo.set(DEFAULT_PROMPT_LABEL)
-
-            if saved:
-                save_ui_config(prompt_file="")
+    if choice != saved:
+        save_ui_config(prompt_file=choice)
 
     if button is not None:
         apply_mode_text()
@@ -377,14 +144,14 @@ def refresh_prompt_files():
 
 def current_prompt_label():
     if prompt_combo is None:
-        return DEFAULT_PROMPT_LABEL
+        return ""
 
     label = prompt_combo.get()
-    return label if label in prompt_files else DEFAULT_PROMPT_LABEL
+    return label if label in prompt_files else ""
 
 
 def current_button_text():
-    if current_prompt_label() != DEFAULT_PROMPT_LABEL:
+    if not selected_prompt_supports_modes():
         return "生成并发送"
 
     return MODES[current_mode()]["button"]
@@ -394,9 +161,7 @@ def on_prompt_selected(choice):
     if generating:
         return
 
-    if choice == DEFAULT_PROMPT_LABEL or choice not in prompt_files:
-        save_ui_config(prompt_file="")
-    else:
+    if choice in prompt_files:
         save_ui_config(prompt_file=choice)
 
     apply_mode_text()
@@ -404,13 +169,7 @@ def on_prompt_selected(choice):
 
 def open_prompts_folder():
     try:
-        PROMPTS_DIR.mkdir(parents=True, exist_ok=True)
-
-        if os.name == "nt":
-            os.startfile(PROMPTS_DIR)
-        else:
-            webbrowser.open(PROMPTS_DIR.as_uri())
-
+        prompt_manager.open_prompts_folder()
     except OSError as e:
         messagebox.showerror(
             "打开失败",
@@ -419,29 +178,21 @@ def open_prompts_folder():
 
 
 def resolve_generation_prompt():
-    """返回 (system_prompt, 是否使用自定义提示词)。"""
+    """读取当前选中的提示词文件，返回 (system_prompt, 是否整篇自定义提示词)。"""
     label = current_prompt_label()
 
-    if label == DEFAULT_PROMPT_LABEL:
-        return MODES[current_mode()]["prompt"], False
-
-    path = prompt_files.get(label)
-    if path is None or not path.is_file():
+    if not label:
         raise PromptFileError(
-            f"提示词文件「{label}.md」不存在，请刷新提示词列表。"
+            "prompts 文件夹里没有可用的提示词文件"
+            "（readme.md 不会被识别），"
+            "请放入一个 .md 提示词文件后点「刷新」。"
         )
 
-    try:
-        text = path.read_text(encoding="utf-8-sig").strip()
-    except OSError as e:
-        raise PromptFileError(f"读取提示词文件失败：{e}") from e
-
-    if not text:
-        raise PromptFileError(
-            f"提示词文件「{path.name}」是空的，请填写内容后再试。"
-        )
-
-    return text, True
+    return prompt_manager.load_selected_prompt(
+        label,
+        prompt_files,
+        current_mode()
+    )
 
 
 # 生成龙语
@@ -537,10 +288,14 @@ def request_api(user_input, settings):
     mode = settings.get("mode", "回复模式")
     max_tokens = settings.get("max_tokens", 500)
     custom_prompt = bool(settings.get("custom_prompt"))
-    system_prompt = (
-        settings.get("system_prompt")
-        or MODES[mode]["prompt"]
-    )
+    system_prompt = settings.get("system_prompt") or ""
+
+    if not system_prompt:
+        result_queue.put((
+            False,
+            "未找到可用的提示词，请检查 prompts 文件夹中的提示词文件。"
+        ))
+        return
 
     if custom_prompt:
         # 自定义提示词的输出长度可能和翻译模式一样长
@@ -1430,15 +1185,24 @@ def copy_reply():
 
 # 根据当前模式更新提示文字和按钮文字
 def apply_mode_text():
-    custom_label = current_prompt_label()
+    label = current_prompt_label()
+    shortcut = "（Enter 生成并发送 · Shift+Enter 换行 · Ctrl+Enter 仅生成）"
 
-    if custom_label != DEFAULT_PROMPT_LABEL:
+    if not label:
         hint_label.configure(
-            text=(
-                f"自定义提示词：{custom_label}"
-                "（Enter 生成并发送 · Shift+Enter 换行 · Ctrl+Enter 仅生成）"
-            )
+            text="prompts 文件夹里没有可用的提示词文件（readme.md 不会被识别）"
         )
+
+        if mode_switch is not None:
+            mode_switch.configure(state="disabled")
+
+        if button is not None and button.cget("state") != "disabled":
+            button.configure(text="生成并发送")
+
+        return
+
+    if not selected_prompt_supports_modes():
+        hint_label.configure(text=f"自定义提示词：{label}{shortcut}")
 
         if mode_switch is not None:
             mode_switch.configure(state="disabled")
@@ -1454,10 +1218,7 @@ def apply_mode_text():
     mode = MODES[current_mode()]
 
     hint_label.configure(
-        text=(
-            mode["placeholder"]
-            + "（Enter 生成并发送 · Shift+Enter 换行 · Ctrl+Enter 仅生成）"
-        )
+        text=mode["placeholder"] + shortcut
     )
 
     if button.cget("state") != "disabled":
@@ -1513,10 +1274,10 @@ def ui():
         prompt_row,
         width=280,
         state="readonly",
-        values=[DEFAULT_PROMPT_LABEL],
+        values=[],
         command=on_prompt_selected
     )
-    prompt_combo.set(DEFAULT_PROMPT_LABEL)
+    prompt_combo.set("")
     prompt_combo.pack(side="left", padx=5)
 
     ctk.CTkButton(

@@ -18,7 +18,7 @@ DEFAULT_CONFIG = {
     "qq_target_type": "group",
     "qq_target_id": "",
     "qq_target_name": "",
-    "prompt_file": ""
+    "prompt_file": "GPT"
 }
 
 
