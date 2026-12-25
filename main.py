@@ -1,10 +1,21 @@
 
 from openai import OpenAI
 from config import load_config, save_config
+from qq_sender import (
+    QQAccount,
+    discover_accounts,
+    get_friend_list,
+    get_group_list,
+    get_login_info,
+    markdown_to_plain,
+    send_text,
+    snowluma_dir,
+)
 from tkinterweb import HtmlFrame
 from tkinter import messagebox
 from queue import Queue, Empty
 from textwrap import dedent
+from dataclasses import replace
 import customtkinter as ctk
 import markdown
 import threading
@@ -15,8 +26,22 @@ import re
 # 初始化配置
 config = load_config()
 result_queue = Queue()
+send_queue = Queue()
+accounts_queue = Queue()
+targets_queue = Queue()
 last_reply = ""
 generating = False
+pending_target = None
+
+# QQ 选择状态
+accounts = []
+account_by_label = {}
+selected_account = None
+selected_target = None
+targets_by_type = {"group": [], "friend": []}
+targets_loaded = False
+accounts_request_id = 0
+targets_request_id = 0
 
 # 值得注意的是提示词也是GPT生成的😂
 from textwrap import dedent
@@ -232,12 +257,12 @@ MODES = {
     "回复模式": {
         "prompt": SYSTEM_PROMPT,
         "placeholder": "请输入对方的消息",
-        "button": "生成龙语"
+        "button": "生成并发送"
     },
     "翻译模式": {
         "prompt": TRANSLATE_PROMPT,
         "placeholder": "请输入要翻译成龙语的一段话",
-        "button": "翻译成龙语"
+        "button": "翻译并发送"
     }
 }
 
@@ -290,15 +315,15 @@ def resolve_api_key(settings):
 
 
 def current_mode():
-    mode = config.get("mode", "回复模式")
-    return mode if mode in MODES else "回复模式"
+    mode = config.get("mode", "翻译模式")
+    return mode if mode in MODES else "翻译模式"
 
 
 # 生成龙语
-def generate():
-    global generating
+def generate(send=True):
+    global generating, pending_target
 
-    # Ctrl+Enter 不经过按钮，生成过程中需要在这里拦截，避免重复请求
+    # 回车和按钮都经过这里，生成过程中需要拦截，避免重复请求
     if generating:
         return
 
@@ -306,6 +331,18 @@ def generate():
 
     if not user_input:
         return
+
+    target = None
+    if send:
+        if selected_account is None or selected_target is None:
+            messagebox.showwarning(
+                "提示",
+                "请先在上方选择 QQ 账号和要发送的聊天；"
+                "如果只想生成不发送，请按 Ctrl+Enter。"
+            )
+            return
+        target = dict(selected_target)
+        target["account"] = selected_account
 
     if not resolve_api_key(config)[0]:
         messagebox.showwarning(
@@ -319,6 +356,9 @@ def generate():
         return
 
     generating = True
+    pending_target = target
+
+    set_qq_controls_enabled(False)
 
     button.configure(
         state="disabled",
@@ -337,6 +377,25 @@ def generate():
     ).start()
 
     app.after(100, check_result)
+
+
+def finish_generation():
+    """生成与发送流程结束（无论成功失败），恢复界面状态。"""
+    global generating, pending_target
+
+    generating = False
+    pending_target = None
+
+    button.configure(
+        state="normal",
+        text=MODES[current_mode()]["button"]
+    )
+
+    copy_button.configure(
+        state="normal" if last_reply else "disabled"
+    )
+
+    set_qq_controls_enabled(True)
 
 
 # 后台 API 请求
@@ -391,8 +450,6 @@ def request_api(user_input, settings):
 
 # 主线程检查生成结果
 def check_result():
-    global generating
-
     try:
         success, reply = result_queue.get_nowait()
 
@@ -400,32 +457,84 @@ def check_result():
         app.after(100, check_result)
         return
 
-    try:
-        if success:
+    target = pending_target
+
+    if success:
+        try:
             render_markdown(reply)
-        else:
+        except Exception as e:
             messagebox.showerror(
-                "生成失败",
-                reply
+                "渲染失败",
+                str(e)
             )
+            finish_generation()
+            return
 
-    except Exception as e:
+        if target is not None:
+            button.configure(text="正在发送...")
+            set_qq_status(
+                f"正在发送到「{target['name']}」...",
+                "#E6A23C"
+            )
+            threading.Thread(
+                target=send_worker,
+                args=(reply, target),
+                daemon=True
+            ).start()
+            app.after(100, check_send_result)
+            return
+    else:
         messagebox.showerror(
-            "渲染失败",
-            str(e)
+            "生成失败",
+            reply
         )
 
-    finally:
-        generating = False
+    finish_generation()
 
-        button.configure(
-            state="normal",
-            text=MODES[current_mode()]["button"]
+
+# 后台发送到 QQ
+def send_worker(reply, target):
+    try:
+        plain = markdown_to_plain(reply)
+        if not plain:
+            raise ValueError("生成结果为空，未发送。")
+        message_ids = send_text(
+            target["account"],
+            target["type"],
+            target["id"],
+            plain
+        )
+        send_queue.put((True, target, message_ids))
+    except Exception as e:
+        send_queue.put((False, target, str(e)))
+
+
+# 主线程检查发送结果
+def check_send_result():
+    try:
+        success, target, payload = send_queue.get_nowait()
+    except Empty:
+        app.after(100, check_send_result)
+        return
+
+    if success:
+        count = len(payload)
+        suffix = f"（分 {count} 条发送）" if count > 1 else ""
+        set_qq_status(
+            f"已发送到「{target['name']}」{suffix}",
+            "#3A9D5D"
+        )
+    else:
+        set_qq_status(
+            f"发送失败：{payload}",
+            "#D9534F"
+        )
+        messagebox.showerror(
+            "发送失败",
+            str(payload)
         )
 
-        copy_button.configure(
-            state="normal" if last_reply else "disabled"
-        )
+    finish_generation()
 
 
 # Markdown 渲染
@@ -553,7 +662,7 @@ def render_markdown(text):
 def open_settings():
     window = ctk.CTkToplevel(app)
     window.title("设置")
-    window.geometry("450x430")
+    window.geometry("450x520")
     window.resizable(False, False)
 
     window.transient(app)
@@ -678,6 +787,20 @@ def open_settings():
     model_entry.insert(0, config["model"])
     model_entry.pack(pady=5)
 
+    # SnowLuma 目录
+    ctk.CTkLabel(
+        window,
+        text="SnowLuma 目录（用于读取 QQ 账号和 OneBot HTTP 端口）"
+    ).pack(pady=(10, 0))
+
+    snowluma_entry = ctk.CTkEntry(
+        window,
+        width=380,
+        placeholder_text="留空则自动查找，例如 C:\\SnowLuma"
+    )
+    snowluma_entry.insert(0, config.get("snowluma_dir", ""))
+    snowluma_entry.pack(pady=5)
+
     # 保存配置
     def save():
         new_config = config.copy()
@@ -685,6 +808,7 @@ def open_settings():
         new_config["api_base_url"] = url_entry.get().strip()
         new_config["model"] = model_entry.get().strip()
         new_config["api_key_source"] = selected_source()
+        new_config["snowluma_dir"] = snowluma_entry.get().strip()
 
         if new_config["api_key_source"] == "direct":
             new_config["api_key"] = key_entry.get().strip()
@@ -733,9 +857,16 @@ def open_settings():
             return
 
         try:
+            snowluma_changed = (
+                new_config["snowluma_dir"]
+                != str(config.get("snowluma_dir", ""))
+            )
             save_config(new_config)
             config.update(new_config)
             window.destroy()
+
+            if snowluma_changed:
+                refresh_accounts()
 
         except Exception as e:
             messagebox.showerror(
@@ -749,6 +880,393 @@ def open_settings():
         text="保存设置",
         command=save
     ).pack(pady=20)
+
+
+def save_ui_config(**values):
+    config.update(values)
+
+    try:
+        save_config(config)
+
+    except Exception:
+        pass
+
+
+def set_qq_status(text, color="gray"):
+    qq_status_label.configure(text=text, text_color=color)
+
+
+def current_target_type():
+    return "friend" if target_type_switch.get() == "好友" else "group"
+
+
+def set_qq_controls_enabled(enabled):
+    if enabled:
+        refresh_button.configure(state="normal")
+        account_combo.configure(
+            state="readonly" if accounts else "disabled"
+        )
+        target_type_switch.configure(
+            state="normal" if targets_loaded else "disabled"
+        )
+        current_items = targets_by_type.get(current_target_type(), [])
+        target_combo.configure(
+            state="readonly" if current_items else "disabled"
+        )
+    else:
+        refresh_button.configure(state="disabled")
+        account_combo.configure(state="disabled")
+        target_type_switch.configure(state="disabled")
+        target_combo.configure(state="disabled")
+
+
+def discover_worker(request_id, directory):
+    try:
+        raw_accounts = discover_accounts(directory)
+        online = []
+        errors = []
+
+        for account in raw_accounts:
+            try:
+                info = get_login_info(account)
+                nickname = str(info.get("nickname") or "").strip()
+                online.append(replace(account, nickname=nickname))
+            except Exception as e:
+                errors.append((account.uin, str(e)))
+
+        accounts_queue.put((request_id, "ok", online, errors))
+
+    except Exception as e:
+        accounts_queue.put((request_id, "error", str(e)))
+
+
+def check_accounts_result(request_id):
+    if request_id != accounts_request_id:
+        return
+
+    try:
+        item = accounts_queue.get_nowait()
+
+    except Empty:
+        app.after(100, lambda: check_accounts_result(request_id))
+        return
+
+    if item[0] != request_id:
+        app.after(50, lambda: check_accounts_result(request_id))
+        return
+
+    if item[1] == "error":
+        refresh_button.configure(state="normal")
+        set_qq_status(
+            f"读取 SnowLuma 账号失败：{item[2]}",
+            "#D9534F"
+        )
+        return
+
+    _, _, online, errors = item
+    apply_accounts(online, errors)
+
+
+def refresh_accounts():
+    global accounts, account_by_label, selected_account, selected_target
+    global targets_by_type, targets_loaded
+    global accounts_request_id, targets_request_id
+
+    if generating:
+        return
+
+    accounts_request_id += 1
+    request_id = accounts_request_id
+
+    # 让仍在进行中的聊天列表请求作废
+    targets_request_id += 1
+
+    accounts = []
+    account_by_label = {}
+    selected_account = None
+    selected_target = None
+    targets_by_type = {"group": [], "friend": []}
+    targets_loaded = False
+
+    account_combo.configure(values=[], state="disabled")
+    account_combo.set("")
+    target_type_switch.configure(state="disabled")
+    target_combo.configure(values=[], state="disabled")
+    target_combo.set("")
+    refresh_button.configure(state="disabled")
+    set_qq_status("正在读取 SnowLuma 账号...")
+
+    directory = snowluma_dir(config.get("snowluma_dir"))
+
+    threading.Thread(
+        target=discover_worker,
+        args=(request_id, directory),
+        daemon=True
+    ).start()
+
+    app.after(100, lambda: check_accounts_result(request_id))
+
+
+def apply_accounts(online, errors):
+    global accounts, account_by_label, selected_account
+
+    accounts = online
+    account_by_label = {
+        account.label: account for account in accounts
+    }
+    refresh_button.configure(state="normal")
+
+    if not accounts:
+        account_combo.configure(values=[], state="disabled")
+        account_combo.set("")
+        hint = (
+            f"（{errors[0][1]}）" if errors else ""
+        )
+        set_qq_status(
+            "没有可用的 QQ 账号：请确认 SnowLuma 正在运行、"
+            "QQ 已登录，并且账号启用了 OneBot HTTP。" + hint,
+            "#D9534F"
+        )
+        return
+
+    labels = [account.label for account in accounts]
+    account_combo.configure(values=labels, state="readonly")
+
+    wanted = str(config.get("qq_account", ""))
+    chosen = next(
+        (account for account in accounts if account.uin == wanted),
+        accounts[0]
+    )
+    account_combo.set(chosen.label)
+    selected_account = chosen
+
+    if str(config.get("qq_account", "")) != chosen.uin:
+        save_ui_config(qq_account=chosen.uin)
+
+    load_targets(chosen)
+
+
+def on_account_selected(choice):
+    global selected_account, selected_target
+
+    if generating:
+        return
+
+    account = account_by_label.get(choice)
+    if account is None:
+        return
+
+    selected_account = account
+    selected_target = None
+    save_ui_config(qq_account=account.uin)
+    load_targets(account)
+
+
+def targets_worker(request_id, account):
+    try:
+        groups = get_group_list(account)
+        friends = get_friend_list(account)
+        targets_queue.put(
+            (request_id, "ok", account, groups, friends)
+        )
+    except Exception as e:
+        targets_queue.put(
+            (request_id, "error", account, str(e))
+        )
+
+
+def check_targets_result(request_id):
+    if request_id != targets_request_id:
+        return
+
+    try:
+        item = targets_queue.get_nowait()
+
+    except Empty:
+        app.after(100, lambda: check_targets_result(request_id))
+        return
+
+    if item[0] != request_id:
+        app.after(50, lambda: check_targets_result(request_id))
+        return
+
+    if item[1] == "error":
+        set_qq_status(
+            f"读取群聊和好友失败：{item[3]}",
+            "#D9534F"
+        )
+        if selected_account is not None:
+            target_type_switch.configure(state="normal")
+            target_combo.configure(state="disabled")
+        return
+
+    _, _, account, groups, friends = item
+    apply_targets(account, groups, friends)
+
+
+def load_targets(account):
+    global selected_target, targets_loaded, targets_request_id
+
+    targets_request_id += 1
+    request_id = targets_request_id
+
+    selected_target = None
+    targets_loaded = False
+    targets_by_type["group"] = []
+    targets_by_type["friend"] = []
+
+    target_type_switch.configure(state="disabled")
+    target_combo.configure(values=[], state="disabled")
+    target_combo.set("")
+    set_qq_status(f"正在读取 {account.label} 的群聊和好友...")
+
+    threading.Thread(
+        target=targets_worker,
+        args=(request_id, account),
+        daemon=True
+    ).start()
+
+    app.after(100, lambda: check_targets_result(request_id))
+
+
+def build_targets(groups, friends):
+    group_items = []
+    for group in groups:
+        group_id = group.get("group_id")
+        if group_id is None:
+            continue
+        name = str(
+            group.get("group_remark")
+            or group.get("group_name")
+            or group_id
+        ).strip()
+        group_items.append({
+            "type": "group",
+            "id": str(group_id),
+            "name": name,
+            "label": f"{name}（{group_id}）"
+        })
+
+    friend_items = []
+    for friend in friends:
+        user_id = friend.get("user_id")
+        if user_id is None:
+            continue
+        nickname = str(friend.get("nickname") or "").strip()
+        remark = str(friend.get("remark") or "").strip()
+        if remark and nickname and remark != nickname:
+            name = f"{remark}（{nickname}）"
+        else:
+            name = remark or nickname or str(user_id)
+        friend_items.append({
+            "type": "friend",
+            "id": str(user_id),
+            "name": name,
+            "label": f"{name}（{user_id}）"
+        })
+
+    group_items.sort(key=lambda item: item["label"])
+    friend_items.sort(key=lambda item: item["label"])
+    return {"group": group_items, "friend": friend_items}
+
+
+def populate_target_list(account, restore=False):
+    global selected_target
+
+    target_type = current_target_type()
+    items = targets_by_type.get(target_type, [])
+    labels = [item["label"] for item in items]
+
+    target_combo.configure(
+        values=labels,
+        state="readonly" if labels else "disabled"
+    )
+
+    picked = None
+    if (
+        restore
+        and str(config.get("qq_account", "")) == account.uin
+        and config.get("qq_target_type") == target_type
+    ):
+        saved_id = str(config.get("qq_target_id", ""))
+        picked = next(
+            (item for item in items if item["id"] == saved_id),
+            None
+        )
+
+    if picked is not None:
+        target_combo.set(picked["label"])
+        selected_target = picked
+    else:
+        target_combo.set("")
+        selected_target = None
+
+
+def apply_targets(account, groups, friends):
+    global targets_by_type, targets_loaded
+
+    targets_by_type = build_targets(groups, friends)
+    targets_loaded = True
+    target_type_switch.configure(state="normal")
+    populate_target_list(account, restore=True)
+
+    set_qq_status(
+        f"已连接 {account.label}："
+        f"群聊 {len(targets_by_type['group'])} 个、"
+        f"好友 {len(targets_by_type['friend'])} 个",
+        "#3A9D5D"
+    )
+
+
+def switch_target_type(value):
+    global selected_target
+
+    if generating:
+        return
+
+    selected_target = None
+    target_type = "friend" if value == "好友" else "group"
+    save_ui_config(
+        qq_target_type=target_type,
+        qq_target_id="",
+        qq_target_name=""
+    )
+
+    if selected_account is not None and targets_loaded:
+        populate_target_list(selected_account, restore=False)
+
+
+def on_target_selected(choice):
+    global selected_target
+
+    if generating:
+        return
+
+    target_type = current_target_type()
+    item = next(
+        (
+            item for item in targets_by_type.get(target_type, [])
+            if item["label"] == choice
+        ),
+        None
+    )
+    selected_target = item
+
+    if item is not None:
+        save_ui_config(
+            qq_target_type=target_type,
+            qq_target_id=item["id"],
+            qq_target_name=item["name"]
+        )
+
+
+def on_enter(event):
+    # Shift+Enter 保持换行
+    if event.state & 0x0001:
+        return None
+
+    generate(send=True)
+    return "break"
 
 
 # 复制原始 Markdown
@@ -772,7 +1290,10 @@ def apply_mode_text():
     mode = MODES[current_mode()]
 
     hint_label.configure(
-        text=mode["placeholder"] + "（Ctrl+Enter 生成）"
+        text=(
+            mode["placeholder"]
+            + "（Enter 生成并发送 · Shift+Enter 换行 · Ctrl+Enter 仅生成）"
+        )
     )
 
     if button.cget("state") != "disabled":
@@ -794,6 +1315,8 @@ def switch_mode(mode):
 # 初始化 UI
 def ui():
     global entry, output, button, copy_button, hint_label
+    global account_combo, target_combo, target_type_switch
+    global refresh_button, qq_status_label
 
     # 标题
     label = ctk.CTkLabel(
@@ -812,6 +1335,73 @@ def ui():
     mode_switch.set(current_mode())
     mode_switch.pack(pady=5)
 
+    # QQ 发送面板：选择发送账号和聊天对象
+    qq_panel = ctk.CTkFrame(app, fg_color="transparent")
+    qq_panel.pack(pady=5)
+
+    account_row = ctk.CTkFrame(qq_panel, fg_color="transparent")
+    account_row.pack(pady=2)
+
+    ctk.CTkLabel(
+        account_row,
+        text="发送账号"
+    ).pack(side="left", padx=5)
+
+    account_combo = ctk.CTkComboBox(
+        account_row,
+        width=280,
+        state="disabled",
+        values=[],
+        command=on_account_selected
+    )
+    account_combo.set("")
+    account_combo.pack(side="left", padx=5)
+
+    refresh_button = ctk.CTkButton(
+        account_row,
+        text="刷新",
+        width=60,
+        command=refresh_accounts
+    )
+    refresh_button.pack(side="left", padx=5)
+
+    target_row = ctk.CTkFrame(qq_panel, fg_color="transparent")
+    target_row.pack(pady=2)
+
+    ctk.CTkLabel(
+        target_row,
+        text="发送到"
+    ).pack(side="left", padx=5)
+
+    target_type_switch = ctk.CTkSegmentedButton(
+        target_row,
+        values=["群聊", "好友"],
+        command=switch_target_type,
+        state="disabled"
+    )
+    target_type_switch.set(
+        "好友" if config.get("qq_target_type") == "friend" else "群聊"
+    )
+    target_type_switch.pack(side="left", padx=5)
+
+    target_combo = ctk.CTkComboBox(
+        target_row,
+        width=320,
+        state="disabled",
+        values=[],
+        command=on_target_selected
+    )
+    target_combo.set("")
+    target_combo.pack(side="left", padx=5)
+
+    qq_status_label = ctk.CTkLabel(
+        qq_panel,
+        text="正在准备 QQ 选择...",
+        text_color="gray",
+        font=("Microsoft YaHei", 11)
+    )
+    qq_status_label.pack(pady=(2, 0))
+
     # 输入提示
     hint_label = ctk.CTkLabel(
         app,
@@ -829,8 +1419,13 @@ def ui():
     )
     entry.pack(pady=5)
 
-    # Ctrl+Enter 直接生成
-    entry.bind("<Control-Return>", lambda event: (generate(), "break")[1])
+    # Enter 生成并发送，Shift+Enter 换行，Ctrl+Enter 只生成不发送
+    entry.bind("<Return>", on_enter)
+    entry.bind("<KP_Enter>", on_enter)
+    entry.bind(
+        "<Control-Return>",
+        lambda event: (generate(False), "break")[1]
+    )
 
     # 生成按钮
     button = ctk.CTkButton(
@@ -882,6 +1477,9 @@ def ui():
 
     # 初始化 Markdown 区域
     render_markdown("")
+
+    # 启动后自动读取 SnowLuma 账号
+    app.after(300, refresh_accounts)
 
 
 # 程序入口

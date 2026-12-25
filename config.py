@@ -11,7 +11,13 @@ DEFAULT_CONFIG = {
     "api_key_env": "",
     "model": "deepseek-chat",
     "temperature": 0.7,
-    "max_tokens": 500
+    "max_tokens": 500,
+    "mode": "翻译模式",
+    "snowluma_dir": "",
+    "qq_account": "",
+    "qq_target_type": "group",
+    "qq_target_id": "",
+    "qq_target_name": ""
 }
 
 
